@@ -99,7 +99,7 @@ async def choose(tasks, literal, deadline):
             try: item=t.result()
             except Exception: continue
             if (item and item.get("source_window") and item.get("event_id") not in literal
-                    and item.get("use") in {"mention","understand"}):
+                    and item.get("use") == "mention"):
                 return {**item,"_assoc_origin":"shortlist" if t is tasks[0] else "current_query"}
     return None
 
@@ -109,8 +109,6 @@ def lookup_status():
 
 
 def render(item):
-    if item.get("use") == "understand":
-        return "（这轮留意对方当下的处境，顺着对方的话回应即可。）"
     # Only source-verified quotes become historical detail. Plan and outcome
     # claims travel separately so an unknown outcome cannot read as completed.
     source = str(item.get("source_window") or "")

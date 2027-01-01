@@ -20,6 +20,11 @@ class TurnBudgetTests(unittest.IsolatedAsyncioTestCase):
         f.set_result(dict(event_id="dup",use="mention",source_window="text"))
         self.assertIsNone(await choose((f,None),("dup",),time.monotonic()+.05))
 
+    async def test_only_mention_is_chosen(self):
+        f=asyncio.get_running_loop().create_future()
+        f.set_result(dict(event_id="event",use="understand",source_window="text"))
+        self.assertIsNone(await choose((f,None),(),time.monotonic()+.05))
+
     async def test_source_capsule_and_no_unearned_credit(self):
         item=dict(date="2040-04-04",excerpt="给样件盖章",source_window="灯变蓝以后，给样件盖章，再把样件放回隔板。", use="mention")
         s=render(item)
@@ -27,7 +32,6 @@ class TurnBudgetTests(unittest.IsolatedAsyncioTestCase):
         self.assertLessEqual(len(s),300)
         self.assertFalse(actually_mentioned(item,"", "嗯，知道了。"))
         self.assertFalse(render({**item,"excerpt":"编造的时间"}))
-        self.assertNotIn("样件",render({**item,"use":"understand"}))
 
 
     async def test_paraphrased_event_with_distinctive_anchors(self):

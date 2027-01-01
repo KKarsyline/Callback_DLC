@@ -47,10 +47,10 @@ class AdmissionWireTests(unittest.IsolatedAsyncioTestCase):
             {"candidates": []}, {"candidates": [self.fresh, self.fresh]},
             *({"candidates": [{**self.fresh, key: "different"}]} for key in self.binding),
             {"candidates": [{**self.fresh, "source_window": "unrelated"}]},
-            {"candidates": [{**self.fresh, "use": "mention"}]},
+            {"candidates": [{**self.fresh, "use": "understand"}]},
         ):
             with self.subTest(change=change):
-                self.assertIsNone(await self.admit({**self.response, **change}, use="understand"))
+                self.assertIsNone(await self.admit({**self.response, **change}))
 
     async def test_expired_deadline_and_invalid_purpose_skip_rpc(self):
         self.assertIsNone(await self.admit(self.response, use="other"))
@@ -142,12 +142,13 @@ class AdmissionHandoffTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(demo.QUOTE, reply)
         self.assertIn(demo.DIRECT, reply)
 
-    async def test_understand_settles_unused_without_exposing_quote(self):
+    async def test_prepared_pick_reaches_the_reply_with_its_source_text(self):
         await self.prepare()
-        with patch.object(gateway, "_judge", return_value=("tilt-test", "understand")):
-            reply = await self.assert_terminal_token("none", "unused")
-        self.assertEqual(self.workshop.last_context, association.render({"use": "understand"}))
-        self.assertNotIn(demo.QUOTE, reply)
+        with patch.object(gateway, "_judge", return_value="tilt-test"), patch.object(
+                gateway, "final_admission", wraps=gateway.final_admission) as admit:
+            await self.assert_terminal_token("none", "mentioned")
+        self.assertEqual(admit.await_args.args[1]["_assoc_origin"], "shortlist")
+        self.assertIn(demo.QUOTE, self.workshop.last_context)
 
     async def test_timeout_preserves_direct_without_waiting_for_transport_cleanup(self):
         registry = self.workshop.host.registry

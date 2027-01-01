@@ -4,8 +4,10 @@ from __future__ import annotations
 import asyncio
 import json
 import unittest
+from unittest.mock import patch
 
 from pipeline import associative_recall as recall
+from pipeline.association_scheduler import render
 
 
 class FakeRegistry:
@@ -113,8 +115,35 @@ class AssociativeRecallTests(unittest.IsolatedAsyncioTestCase):
         await recall.prepare_after(scope(), "context", failed, "atelier")
         self.assertEqual(await recall.query_current(scope(), "exact query", "latest", failed, "atelier", 100), None)
 
+    async def shortlist(self, answer):
+        source = candidate()
+        validated = {**source, "source_window": "Last spring. We planned a trip.", "selection_token": "token-1"}
+        recall._cache_put(scope(), [source])
+        registry = FakeRegistry({"assoc_validate": ok([validated])})
+        return await recall.start_shortlist(scope(), [], "question", FakeSLM(json.dumps(answer)), registry, "atelier")
+
+    async def test_shortlist_pick_always_delivers_its_source_text(self):
+        # A small model may still send the retired label; it changes nothing.
+        for extra in ({}, {"use": "mention"}, {"use": "understand"}):
+            with self.subTest(extra=extra):
+                result = await self.shortlist({"mode": "pick", "pick": "0", **extra})
+                self.assertEqual(result["use"], "mention")
+                self.assertIn(candidate()["excerpt"], render(result))
+
+    async def test_unknown_extra_key_is_rejected(self):
+        self.assertIsNone(await self.shortlist({"mode": "pick", "pick": "0", "note": "x"}))
+        self.assertIsNone(await self.shortlist({"mode": "pick", "pick": "0", "use": "mention", "note": "x"}))
+
+    async def test_judge_prompt_offers_only_mention(self):
+        slm = FakeSLM('{"mode":"none","pick":null}')
+        with patch.object(slm, "_post", wraps=slm._post) as post:
+            self.assertIsNone(await recall._judge(slm, "recent", [candidate()], "question"))
+        system = post.await_args.kwargs["json"]["messages"][0]["content"]
+        self.assertNotIn("understand", system)
+        self.assertIn("use=mention。", system)
+
     async def test_query_preserves_exact_query_text_and_requires_validated_shape(self):
-        selected = {**candidate(), "source_window": "matching window", "selection_token": "t", "use": "understand"}
+        selected = {**candidate(), "source_window": "matching window", "selection_token": "t", "use": "mention"}
         registry = FakeRegistry({"assoc_query": {"schema_version": "assoc.v1", "status": "ok", "selected": selected}})
         query = "  exact literal query  "
         result = await recall.query_current(scope(), query, "latest message", registry, "atelier", 500)

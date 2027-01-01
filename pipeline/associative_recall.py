@@ -24,7 +24,7 @@ CACHE_TTL_S = 15 * 60
 CACHE_MAX_ROUNDS = 8
 MAX_TEXT_CHARS = 12_000
 MAX_CANDIDATE_ID_CHARS = 512
-_ALLOWED_USE = frozenset({"mention", "understand"})
+_ALLOWED_USE = frozenset({"mention"})
 
 
 @dataclass
@@ -217,8 +217,8 @@ def _recent_text(recent: Any, latest: str) -> str:
     return "\n".join(chunks)[-MAX_TEXT_CHARS:]
 
 
-def _strict_judgment(raw: Any, allowed_ids: set[str]) -> Optional[tuple[str, str]]:
-    """Accept exactly one JSON object with the fixed mode/pick/use contract."""
+def _strict_judgment(raw: Any, allowed_ids: set[str]) -> Optional[str]:
+    """Accept one mode/pick JSON object; a leftover use key is ignored."""
     value: Any = raw
     if isinstance(raw, dict):
         # SLM adapters may return a chat completion wrapper or JSON directly.
@@ -227,7 +227,7 @@ def _strict_judgment(raw: Any, allowed_ids: set[str]) -> Optional[tuple[str, str
                 value = raw["choices"][0]["message"]["content"]
             except (KeyError, IndexError, TypeError):
                 return None
-        elif "content" in raw and not {"mode", "pick", "use"}.issubset(raw):
+        elif "content" in raw and not {"mode", "pick"}.issubset(raw):
             value = raw.get("content")
     if isinstance(value, str):
         value = value.strip()
@@ -239,20 +239,20 @@ def _strict_judgment(raw: Any, allowed_ids: set[str]) -> Optional[tuple[str, str
             value = json.loads(value)
         except (json.JSONDecodeError, TypeError):
             return None
-    if not isinstance(value, dict) or set(value) != {"mode", "pick", "use"}:
+    if not isinstance(value, dict) or set(value) - {"use"} != {"mode", "pick"}:
         return None
-    if value.get("mode") == "none" and value.get("pick") is None and value.get("use") is None:
-        return ("", "")
+    if value.get("mode") == "none" and value.get("pick") is None:
+        return ""
     if value.get("mode") != "pick":
         return None
-    pick, use = value.get("pick"), value.get("use")
+    pick = value.get("pick")
     if type(pick) is int: pick=str(pick)
-    if not isinstance(pick, str) or pick not in allowed_ids or use not in _ALLOWED_USE:
+    if not isinstance(pick, str) or pick not in allowed_ids:
         return None
-    return pick, use
+    return pick
 
 
-async def _judge(slm: Any, messages: str, candidates: list[dict[str, Any]], latest: str = "") -> Optional[tuple[str, str]]:
+async def _judge(slm: Any, messages: str, candidates: list[dict[str, Any]], latest: str = "") -> Optional[str]:
     if slm is None or not candidates:
         return None
     rows = [{"id":str(i),"why":str(c.get("reason",""))[:100],"excerpt":str(c.get("evidence_context") or c["excerpt"])[:240],
@@ -265,7 +265,7 @@ async def _judge(slm: Any, messages: str, candidates: list[dict[str, Any]], late
               "请区分仅同主题和真正的结构对应。只共同出现一个词或笼统情绪时选空；"
               "归档条目需要当前线索和过去的具体原文同时支持这种联系，不能拿旧状态推断现在。"
               'JSON 只含 mode、pick、use。空为 {"mode":"none","pick":null,"use":null}。'
-              '若选中，mode=pick，pick=候选的短编号，use=mention 或 understand。')
+              '若选中，mode=pick，pick=候选的短编号，use=mention。')
     user_content=json.dumps({"current":latest,"recent":messages,"ranked_sources":rows},ensure_ascii=False)
     try:
         from pipeline.assoc_budget import reserve
@@ -279,9 +279,8 @@ async def _judge(slm: Any, messages: str, candidates: list[dict[str, Any]], late
         response=await slm._post("/chat/completions",json=payload,_retries=0)
         response.raise_for_status()
         answer=_strict_judgment(response.json(),{row["id"] for row in rows})
-        if not answer or not answer[0]:return None
-        index,use=answer
-        return candidates[int(index)]["candidate_id"],use
+        if not answer:return None
+        return candidates[int(answer)]["candidate_id"]
     except Exception:
         logger.debug("associative SLM judgment unavailable", exc_info=True)
         return None
@@ -325,11 +324,10 @@ async def _shortlist(
             judgment = await _judge(slm, messages, current, latest)
         if not judgment:
             return None
-        picked_id, use = judgment
         for item in validated:
-            if item and item.get("candidate_id") == picked_id:
+            if item and item.get("candidate_id") == judgment:
                 result = dict(item)
-                result["use"] = use
+                result["use"] = "mention"
                 return result
     except Exception:
         logger.debug("associative shortlist failed open", exc_info=True)
