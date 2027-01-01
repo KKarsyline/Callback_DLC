@@ -9,4 +9,4 @@
 | `query-first.patch` | 只改变后台对近期对话提出查询的方式 | 隔离回放对照项；未上线。 |
 | `add_one.py` | 保持原查找方式，针对一件已确认漏找的事，核验后最多追加一条；保留旧线索和计划 | 备选，不做自动回填。额外成功的两次回放来自同一事件。 |
 
-在独立副本的包根目录执行 `git apply --check experiments/topic-and-relation.patch` 可先验证补丁是否匹配。两个写入提示补丁针对同一原版，不叠加。定点补写可通过 `python -m pytest -q tests/test_experimental_add.py` 在临时数据库试验。真实索引、可定位个人的查询、运行记录和一次性生产运维脚本未收录。
+在独立副本的包根目录执行 `git apply --check experiments/topic-and-relation.patch` 可先验证补丁是否匹配。两个写入提示补丁针对同一原版，不叠加。补丁里的计划和结果字段在写入时已不再读取，改由后台复核判断。定点补写可通过 `python -m pytest -q tests/test_experimental_add.py` 在临时数据库试验。真实索引、可定位个人的查询、运行记录和一次性生产运维脚本未收录。

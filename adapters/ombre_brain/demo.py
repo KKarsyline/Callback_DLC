@@ -18,7 +18,7 @@ class FixtureCompletions:
 
     async def create(self, *, messages, **options):
         prompt = messages[-1]["content"]
-        if "EVIDENCE:\n" in prompt:
+        if '"keep"' not in prompt:  # the verification prompt also quotes the evidence
             cue = {"cue_type": "detail", "cue_text": "amber lantern", "quote": QUOTE}
             data = {"cues": [cue] if QUOTE in prompt else []}
         else:

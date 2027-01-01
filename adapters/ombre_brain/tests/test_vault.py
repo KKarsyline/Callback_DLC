@@ -5,13 +5,15 @@ import os
 import shutil
 import stat
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import yaml
 
-from adapters.ombre_brain import OmbreVault, host_recall, local_recall
+from adapters.ombre_brain import OmbreVault, host_recall, local_recall, vault as vault_module
 from adapters.ombre_brain.demo import EXAMPLE, QUOTE, fixture_model, validation_request
 from adapters.ombre_brain.vault import PolicyUnavailable
 
@@ -45,6 +47,95 @@ class VaultTest(unittest.IsolatedAsyncioTestCase):
         path.write_text("---\n" + yaml.dump(header, Dumper=PlainHeader, allow_unicode=True) +
                         "---\n\n" + body + "\n", encoding="utf-8")
         return path
+
+    def quiet(self):
+        """ctime cannot be set, so look at the files from an hour later."""
+        clock = patch("time.time_ns", return_value=time.time_ns() + 3600 * 10**9)
+        clock.start()
+        self.addCleanup(clock.stop)
+        reads = patch.object(vault_module, "_read_bucket", wraps=vault_module._read_bucket)
+        self.addCleanup(reads.stop)
+        return reads.start()
+
+    def bodies(self, vault=None):
+        return [m["text"] for m in (vault or self.vault).moments.list_all()]
+
+    async def test_unchanged_quiet_file_is_parsed_once(self):
+        path = self.write()
+        os.utime(path, (1_700_000_000, 1_700_000_000))
+        reads = self.quiet()
+        for _ in range(3):
+            self.assertEqual([QUOTE], self.bodies())
+        self.assertEqual(1, reads.call_count)
+        first = await self.vault.get("example-event")
+        first["content"] = "changed by a caller"
+        first["metadata"]["source_raw_event_ids"].append(1)
+        first["metadata"]["ob_revision"] = ""
+        again = await self.vault.get("example-event")
+        self.assertEqual(QUOTE, again["content"])
+        self.assertEqual(1, len(again["metadata"]["source_raw_event_ids"]))
+        self.assertTrue(again["metadata"]["ob_revision"])
+        self.assertEqual(1, reads.call_count)
+
+    async def test_fresh_file_is_not_cached(self):
+        self.write()
+        with patch.object(vault_module, "_read_bucket", wraps=vault_module._read_bucket) as reads:
+            self.bodies(), self.bodies()
+        self.assertEqual(2, reads.call_count)
+
+    async def test_cached_files_show_every_change_on_the_next_read(self):
+        path = self.write(body="Exhibit A")
+        os.utime(path, (1_700_000_000, 1_700_000_000))
+        self.quiet()
+        self.assertEqual(["Exhibit A"], self.bodies())
+        path.write_bytes(path.read_bytes().replace(b"Exhibit A", b"Exhibit B"))
+        os.utime(path, (1_700_000_000, 1_700_000_000))
+        self.assertEqual(["Exhibit B"], self.bodies())
+
+        outside = self.temp / "copy.md"
+        os.link(path, outside)
+        self.assertEqual([], self.bodies())
+        outside.unlink()
+        self.assertEqual(["Exhibit B"], self.bodies())
+
+        shutil.copy2(path, outside)
+        path.unlink()
+        path.symlink_to(outside)
+        self.assertEqual([], self.bodies())
+        path.unlink()
+        shutil.copy2(outside, path)
+        self.assertEqual(["Exhibit B"], self.bodies())
+
+        duplicate = self.write("second.md", body="Exhibit C")
+        self.assertEqual([], self.bodies())
+        duplicate.unlink()
+        self.assertEqual(["Exhibit B"], self.bodies())
+
+        moved = path.rename(path.with_name("renamed.md"))
+        self.assertEqual(["Exhibit B"], self.bodies())
+        hidden = moved.rename(moved.with_name("renamed.txt"))
+        self.assertEqual([], self.bodies())
+        hidden.rename(path)
+        self.assertEqual(["Exhibit B"], self.bodies())
+        path.unlink()
+        self.assertEqual([], self.bodies())
+
+    async def test_cached_parse_never_carries_authorization(self):
+        path = self.write()
+        archived = self.write("old.md", folder=self.root / "archive", id="old", type="archived")
+        grant = {"id": "old", "original_type": "dynamic",
+                 "sha256": hashlib.sha256(archived.read_bytes()).hexdigest()}
+        policy = {"dynamic_ids": ["example-event"], "archives": {"old.md": grant}}
+        vault = OmbreVault(self.root, read_policy=lambda: policy)
+        reads = self.quiet()
+        self.assertEqual(2, len(self.bodies(vault)))
+        self.assertEqual(2, len(self.bodies(vault)))
+        self.assertEqual(2, reads.call_count)  # neither tree evicts the other
+        grant["sha256"] = "0" * 64
+        self.assertEqual(1, len(self.bodies(vault)))
+        policy["dynamic_ids"] = []
+        self.assertEqual([], self.bodies(vault))
+        self.assertTrue(path.exists())
 
     async def test_literal_body_and_stable_id_after_rename(self):
         path = self.write(body="A [[workbench]]\n@Example: labelled words.",
@@ -234,10 +325,9 @@ class VaultTest(unittest.IsolatedAsyncioTestCase):
             if "Return {\"cues\"" in prompt:
                 quote = plan if plan in prompt else outcome
                 payload = {"cues": [{"cue_type": "unfinished" if quote == plan else "detail",
-                                     "quote": quote, "cue_text": "lantern repair",
-                                     "plan_state": "planned", "plan_quote": plan}]}
+                                     "quote": quote, "cue_text": "lantern repair"}]}
             elif '"keep"' in prompt:
-                payload = {"keep": [0], "plans": [{"id": 0, "state": "planned", "quote": plan}]}
+                payload = {"keep": [0]}
             else:
                 self.assertIn(outcome, prompt)
                 payload = {"items": [{"id": "0", "plan_state": "planned", "plan_quote": plan,

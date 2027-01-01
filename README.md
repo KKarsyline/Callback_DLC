@@ -67,7 +67,7 @@ SQL、笔记文件或向量库都可以接。关键条件是能按稳定 ID 回�
 | `await buckets.list_all(include_archive=True)` / `await buckets.get(id)` | 返回事件 `id`、当前正文 `content` 及日期、可见性等元数据。枚举须覆盖授权全集；暂时读失败要报错，返回空集合会被当成确实没有可用记录。 |
 | `raw_events.superseded_ids()`、可选的 `list_edges()` | 前者返回已作废的数字来源 ID，与元数据 `source_raw_event_ids` 对应；后者只传可核验的 `same_event` / `updates` 关系。没有关系可以省略，不能按同一天或同话题猜结果。 |
 
-使用 [open_service](service.py) 打开服务。不同受众或授权集合使用独立实例和状态目录。旧记忆可用 `await index.rebuild(limit=12)` 分批建索引，也可以使用[回填入口](backfill.py)。
+使用 [open_service](service.py) 打开服务。不同受众或授权集合使用独立实例和状态目录。旧记忆可用 `await index.rebuild(limit=12)` 分批建索引，也可以使用[回填入口](backfill.py)。从旧版升级请先看[更新记录](docs/UPDATES.md)。
 
 ### 两条路线共用 · 接聊天应用
 

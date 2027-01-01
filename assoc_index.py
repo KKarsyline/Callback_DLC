@@ -337,44 +337,16 @@ class AssocIndex:
             if not quote or len(quote) > _MAX_QUOTE_CHARS or quote not in source or quote in seen:
                 continue
             seen.add(quote)
-            plan_quote = str(item.get("plan_quote") or "")
-            outcome_quote = str(item.get("outcome_quote") or "")
-            plan_state = str(item.get("plan_state") or "unknown")
-            outcome_state = str(item.get("outcome_state") or "unknown")
-            if kind!="unfinished" or plan_state != "planned" or not plan_quote or len(plan_quote) > _MAX_QUOTE_CHARS or plan_quote not in source:
-                plan_state, plan_quote = "unknown", ""
-            if outcome_state not in {"completed", "cancelled", "rescheduled"} or not outcome_quote or len(outcome_quote) > _MAX_QUOTE_CHARS or outcome_quote not in source:
-                outcome_state, outcome_quote = "unknown", ""
-            accepted.append({"cue_text": cue, "quote": quote, "cue_type": kind,
-                             "plan_state": plan_state, "plan_quote": plan_quote,
-                             "outcome_state": outcome_state, "outcome_quote": outcome_quote})
+            accepted.append({"cue_text": cue, "quote": quote, "cue_type": kind})
         if not accepted: return []
-        from assoc_plans import valid_outcome_quote
+        # Plans and outcomes are checked separately in assoc_plans; asking for both
+        # in this one call made the model reject whole segments.
         verification = self._parse_json(await self._complete(
-            '核对每项的引文是否支持其检索线索。只保留有原文支持的线索。对计划和结果分别复核：计划必须是明确承诺/安排而非愿望或假设；结果必须明确属于同一事件，不能由否定、假设、日期或无关动作推出。只在原文逐字引文准确且结论明确时在计划/结果字段保留状态与引文，否则置为 unknown 和空引文。输出 JSON {"keep":[通过项零基序号],"plans":[{"id":0,"state":"planned","quote":"原文引文"}],"outcomes":[{"id":0,"state":"completed|cancelled|rescheduled","quote":"原文引文"}]}。\n'
-            + _json(accepted), max_tokens=220))
+            '核对每项的引文是否支持其检索线索。假想提问可作为未来问题；不能多出动机、已完成结果或稳定偏好。输出 JSON {"keep":[通过项的零基整数序号]}。\n'
+            'EVIDENCE:\n' + source + '\n待核对：\n' + _json(accepted), max_tokens=220))
         if isinstance(verification, dict) and isinstance(verification.get("keep"), list):
             kept = {n for n in verification["keep"] if type(n) is int}
-            plans = {x.get("id"): x for x in verification.get("plans", []) if isinstance(x, dict)}
-            outcomes = {x.get("id"): x for x in verification.get("outcomes", []) if isinstance(x, dict)}
-            result = []
-            for i, row in enumerate(accepted):
-                if i not in kept:
-                    continue
-                item = dict(row)
-                plan = plans.get(i, {})
-                if plan.get("state") == "planned" and plan.get("quote") == row["plan_quote"] and row["plan_quote"]:
-                    item["plan_state"] = "planned"
-                else:
-                    item["plan_state"], item["plan_quote"] = "unknown", ""
-                outcome = outcomes.get(i, {})
-                if (item["plan_state"]=="planned" and valid_outcome_quote(row["outcome_quote"]) and row["outcome_quote"]!=item["plan_quote"] and outcome.get("state")==row["outcome_state"] and outcome.get("state") in {"completed", "cancelled", "rescheduled"}
-                        and outcome.get("quote") == row["outcome_quote"] and row["outcome_quote"]):
-                    item["outcome_state"] = outcome["state"]
-                else:
-                    item["outcome_state"], item["outcome_quote"] = "unknown", ""
-                result.append(item)
-            return result
+            return [row for i, row in enumerate(accepted) if i in kept]
         raise ValueError("invalid verification response")
 
     async def _embed(self, text: str) -> list[float] | None:
@@ -397,38 +369,53 @@ class AssocIndex:
                 return {"busy":True,"complete":False,"failed":0,"indexed":0}
             return await self._rebuild(limit,bucket_ids)
 
-    async def _rebuild(self, limit: int, bucket_ids=None):
-        """Scan source metadata cheaply, charge the limit only to changed events."""
+    async def _moment_source(self, selected):
+        """Return a reader of moment rows; only a paged port reads inside the calling worker."""
+        paged = getattr(self.moment_store, "iter_moments", None)
+        if paged: return lambda: paged(bucket_ids=selected or None)
         reader = getattr(self.moment_store, "list_all_async", None)
         moments = await reader() if reader else self.moment_store.list_all()
-        selected = set(bucket_ids or ())
-        if selected: moments = [m for m in moments if m.get("bucket_id") in selected]
+        return lambda: moments
+
+    async def _live_buckets(self):
         buckets = {b["id"]:b for b in await self._all_buckets()}
         retired = set(await self._retired_source_ids()) if hasattr(self.raw_event_store, "superseded_ids") else set()
-        buckets = {key: bucket for key, bucket in buckets.items() if not any(
+        return {key: bucket for key, bucket in buckets.items() if not any(
             str(ref).isdigit() and int(ref) in retired
             for ref in (bucket.get("metadata") or {}).get("source_raw_event_ids", ()) or ())}
+
+    def _scan_changes(self, rows, buckets, selected, limit):
+        """Read the whole source before calling anything stale; keep at most limit changes."""
         with self._connect() as db:
             states=dict(db.execute("SELECT moment_id,evidence_version FROM assoc_state"))
-        counters={"scanned":len(moments),"indexed":0,"unchanged":0,"ineligible":0,"failed":0,"stale_removed":0,"complete":True}
-        pending=[]
-        for m in moments:
+        counters={"scanned":0,"indexed":0,"unchanged":0,"ineligible":0,"failed":0,"stale_removed":0,"complete":True}
+        pending,allowed=[],set()
+        for m in rows():
+            if selected and m.get("bucket_id") not in selected: continue
+            counters["scanned"]+=1
             mid=m["moment_id"]; b=buckets.get(m["bucket_id"])
             if not b or not self._eligible(m,b):
                 counters["ineligible"]+=1
                 continue
+            if not selected: allowed.add(mid)
             rev=self._snapshot(m,b)
             if states.get(mid)==rev:
                 counters["unchanged"]+=1
-                continue
-            pending.append((m,b,rev))
-        if not selected:
-            allowed={m["moment_id"] for m in moments if self._eligible(m,buckets.get(m["bucket_id"]))}
-            stale=set(states)-allowed
-            if stale:
-                await asyncio.to_thread(self._remove_stale, stale)
-                counters["stale_removed"]=len(stale)
-        counters["complete"]=len(pending)<=limit
+            elif len(pending)<limit:
+                pending.append((m,b,rev))
+            else:
+                counters["complete"]=False
+        return pending, set() if selected else set(states)-allowed, counters
+
+    async def _rebuild(self, limit: int, bucket_ids=None):
+        """Scan source metadata cheaply, charge the limit only to changed events."""
+        selected = set(bucket_ids or ())
+        rows = await self._moment_source(selected)
+        buckets = await self._live_buckets()
+        pending, stale, counters = await asyncio.to_thread(self._scan_changes, rows, buckets, selected, limit)
+        if stale:
+            await asyncio.to_thread(self._remove_stale, stale)
+            counters["stale_removed"]=len(stale)
         async def one(m,b,version):
             mid=m["moment_id"]
             try:
@@ -442,9 +429,7 @@ class AssocIndex:
                         raise RuntimeError("empty cue vector")
                     cid=_hash(_json([mid,version,cue["cue_type"],cue["quote"]]))
                     staged.append((cid,mid,b["id"],version,cue["cue_text"],cue["quote"],cue["cue_type"],
-                                   np.asarray(vector,dtype="<f4").tobytes() if vector else None,getattr(self.embedding_engine,"model",None),time.time(),
-                                   cue.get("plan_state", "unknown"), cue.get("plan_quote", ""),
-                                   cue.get("outcome_state", "unknown"), cue.get("outcome_quote", "")))
+                                   np.asarray(vector,dtype="<f4").tobytes() if vector else None,getattr(self.embedding_engine,"model",None),time.time()))
                 fresh=await self._bucket(b["id"]); current=await self._fresh_moment(mid)
                 if not fresh or not current or not self._eligible(current,fresh) or self._snapshot(current,fresh)!=version:
                     return
@@ -453,8 +438,8 @@ class AssocIndex:
             except Exception as exc:
                 logger.warning("assoc index skip event=%s kind=%s",mid,type(exc).__name__)
                 counters["failed"]+=1
-        for i in range(0,min(limit,len(pending)),3):
-            await asyncio.gather(*(one(*args) for args in pending[i:min(i+3,limit)]))
+        for i in range(0,len(pending),3):
+            await asyncio.gather(*(one(*args) for args in pending[i:i+3]))
         return counters
 
     def _remove_stale(self, stale):
@@ -466,11 +451,7 @@ class AssocIndex:
         with self._connect() as db:
             db.execute("DELETE FROM assoc_cues WHERE moment_id=?",(mid,))
             db.execute("DELETE FROM assoc_plans WHERE moment_id=?",(mid,))
-            db.executemany("INSERT OR REPLACE INTO assoc_cues VALUES (?,?,?,?,?,?,?,?,?,?)",
-                           (row[:10] for row in staged))
-            db.executemany("INSERT OR REPLACE INTO assoc_plans VALUES (?,?,?,?,?,?,?,?,?,?)",
-                           ((row[0],mid,version,row[10],row[11],row[12],row[13],mid,version,"")
-                            for row in staged if row[10]=="planned"))
+            db.executemany("INSERT OR REPLACE INTO assoc_cues VALUES (?,?,?,?,?,?,?,?,?,?)", staged)
             db.execute("INSERT OR REPLACE INTO assoc_state VALUES (?,?,?)",(mid,version,time.time()))
 
     def _load_features(self):

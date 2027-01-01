@@ -103,5 +103,23 @@ class AssocRecallTests(unittest.IsolatedAsyncioTestCase):
         service._worker.cancel()
 
 
+    async def test_query_judgment_needs_no_use_and_asks_for_the_same_event(self):
+        prompts = []
+
+        async def ask(system, user, *, max_tokens=320):
+            prompts.append(system)
+            return '{"selections":[{"reason":"same workshop visit","id":"0"}]}'
+
+        self.service._ask = ask
+        candidates = [{"candidate_id": "m1", "excerpt": "distinctive detail"}]
+        chosen, = await self.service._judge("context", candidates, query_mode=True)
+        self.assertEqual(chosen["use"], "mention")
+        background, = await self.service._judge("context", candidates, query_mode=False)
+        self.assertNotIn("use", background)
+        self.assertIn("helped only by evidence from that same event", prompts[0])
+        self.assertNotIn("same event", prompts[1])
+        self.assertNotIn("mention|understand", prompts[0])
+
+
 if __name__ == "__main__":
     unittest.main()

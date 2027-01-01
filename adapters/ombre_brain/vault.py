@@ -7,6 +7,7 @@ import os
 import re
 import stat
 import tempfile
+import time
 from contextlib import asynccontextmanager
 from copy import deepcopy
 from datetime import date, datetime
@@ -17,6 +18,7 @@ import yaml
 
 
 _MAX_BYTES = 1024 * 1024
+_QUIET_NS = 2_000_000_000
 _DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 _FLAGS = set("resolved pinned protected anchor dont_surface digested".split())
 _FIELDS = _FLAGS | set("""
@@ -179,6 +181,20 @@ def _read_bucket(directory, name, kind):
     }}
 
 
+def _signature(info):
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns,
+            info.st_nlink, info.st_mode)
+
+
+def _fresh(row):
+    """Copy a parsed row so that callers never share objects with the parse cache."""
+    if not row or not row[1]:
+        return row
+    bid, bucket = row
+    meta = bucket["metadata"]
+    return bid, {**bucket, "metadata": {**meta, "source_raw_event_ids": list(meta["source_raw_event_ids"])}}
+
+
 class OmbreVault:
     """One trusted local buckets_dir, for a single audience and core state."""
 
@@ -191,16 +207,33 @@ class OmbreVault:
         self._observed_sources = set()
         self._sources_lock = Lock()
         self.read_policy = read_policy
+        self._parsed = {}  # tree -> {(location, name, kind): (signature, parsed row)}
+
+    def _parse(self, directory, name, kind, key, old, new):
+        signature = _signature(os.stat(name, dir_fd=directory, follow_symlinks=False))
+        hit = old.get(key)
+        if hit and hit[0] == signature:
+            new[key] = hit
+            return _fresh(hit[1])
+        # A just-written file may change again within the filesystem's timestamp step.
+        quiet = time.time_ns() - max(signature[3], signature[4]) >= _QUIET_NS
+        row = _read_bucket(directory, name, kind)
+        if quiet and _signature(os.stat(name, dir_fd=directory, follow_symlinks=False)) == signature:
+            new[key] = (signature, row)
+        return _fresh(row)
 
     def _scan(self, tree, grants=None):
         rows = {}
-        # Re-open from the configured root for every list and lookup. Keep no
-        # positive cache that could survive suppression, moves, or deletion.
+        # Re-open from the configured root for every list and lookup. Directories and
+        # file identity are re-checked every time; only the parse of byte-identical
+        # (same stat signature) files is reused.
+        old, new = self._parsed.get(tree, {}), {}
         root = os.open(self.base_dir, _DIR)
         try:
             try:
                 folder = os.open(tree, _DIR, dir_fd=root)
             except FileNotFoundError:
+                self._parsed[tree] = new
                 return {}
             try:
                 for location, dirs, names, directory in os.fwalk(".", dir_fd=folder, follow_symlinks=False):
@@ -215,7 +248,8 @@ class OmbreVault:
                             if grant is None:
                                 continue
                         try:
-                            row = _read_bucket(directory, name, "archived" if grant else "dynamic")
+                            kind = "archived" if grant else "dynamic"
+                            row = self._parse(directory, name, kind, (location, name, kind), old, new)
                         except (OSError, ValueError, yaml.YAMLError, OverflowError, RecursionError):
                             continue
                         if row:
@@ -228,6 +262,7 @@ class OmbreVault:
                 os.close(folder)
         finally:
             os.close(root)
+        self._parsed[tree] = new
         return rows
 
     def _view(self):

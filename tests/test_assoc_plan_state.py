@@ -8,6 +8,7 @@ import unittest
 from pathlib import Path
 
 from assoc_index import AssocIndex
+from assoc_plans import refresh_plan_states
 
 
 class _Moments:
@@ -55,13 +56,15 @@ class AssocPlanStateTests(unittest.TestCase):
                        "text": self.text, "source_id": "body", "metadata": {
                            "source_ref": {"path": str(self.path), "content_start_line": 1,
                                           "start_line": 1, "end_line": 1}}}
+        claim = {"id": "0", "plan_state": "planned", "plan_quote": "我计划周五去看展。",
+                 "outcome_state": "completed", "outcome_quote": "我已经看完了展览。",
+                 "outcome_moment_id": "moment-1"}
         self.answers = [
             json.dumps({"cues": [{"cue_text": "看展计划及后续", "cue_type": "unfinished",
-                                  "quote": "我计划周五去看展。", "plan_state": "planned",
-                                  "plan_quote": "我计划周五去看展。", "outcome_state": "completed",
-                                  "outcome_quote": "我已经看完了展览。"}]}),
-            json.dumps({"keep": [0], "plans": [{"id": 0, "state": "planned", "quote": "我计划周五去看展。"}],
-                        "outcomes": [{"id": 0, "state": "completed", "quote": "我已经看完了展览。"}]}),
+                                  "quote": "我计划周五去看展。"}]}),
+            '{"keep":[0]}',
+            json.dumps({"items": [claim]}),
+            json.dumps({"items": [claim]}),
         ]
         self.index = AssocIndex({"state_dir": str(root / "state"), "buckets_dir": str(root)},
                                 _Moments(self.moment), _Buckets(root, self.bucket), object(),
@@ -72,6 +75,9 @@ class AssocPlanStateTests(unittest.TestCase):
     def test_plan_and_result_quotes_are_stored_and_returned(self):
         report = asyncio.run(self.index.rebuild(5))
         self.assertEqual(report["indexed"], 1)
+        with self.index._connect() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM assoc_plans").fetchone()[0], 0)
+        self.assertEqual(asyncio.run(refresh_plan_states(self.index))["reviewed"], 1)
         hit = asyncio.run(self.index.resolve("moment-1"))
         self.assertEqual(hit["plan_state"], "planned")
         self.assertEqual(hit["outcome_state"], "completed")

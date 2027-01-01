@@ -189,8 +189,10 @@ class AssociativeRecall:
         if query_mode:
             instruction = (
                 "Compare the current user turn with each candidate side by side. Return JSON only: "
-                "{\"selections\":[{\"id\":\"0\",\"use\":\"mention|understand\",\"reason\":\"...\"}]}. "
-                "Choose zero or one. Select only when the evidence directly helps this turn. "
+                "{\"selections\":[{\"reason\":\"...\",\"id\":\"0\"}]}. "
+                "Choose zero or one. A question about a particular past event is helped only by evidence from "
+                "that same event: the excerpt itself must show the occasion the question names, and quoted words "
+                "must come from the speaker the question names. Select only when the evidence directly helps this turn. "
                 "Return zero for resting, venting, an unfinished thought, or topic changes. "
                 "Do not infer motives, outcomes, or events from dates. Archived memories need a clear "
                 "matching situation/action or a distinctive detail plus context."
@@ -221,10 +223,7 @@ class AssociativeRecall:
                 continue
             item = {**candidate, "reason": str(choice.get("reason") or candidate.get("reason") or "")[:240]}
             if query_mode:
-                use = str(choice.get("use") or "")
-                if use not in {"mention", "understand"}:
-                    continue
-                item["use"] = use
+                item["use"] = "mention"  # the gateway still requires the field
             output.append(item)
         return output
 

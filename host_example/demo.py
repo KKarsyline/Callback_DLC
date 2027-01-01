@@ -102,8 +102,8 @@ class ScriptedModel:
             answer = {"situations": ["tilted container"], "possible_questions": ["latch for loose pieces"]}
         elif '"selections"' in system:
             rows = codec.loads(user)["candidates"]
-            relevant = '"use"' not in system or codec.loads(user)["context"] == QUESTION
-            answer = {"selections": [{"id": row["id"], "use": "mention"} for row in rows
+            relevant = "possible future recall" in system or codec.loads(user)["context"] == QUESTION
+            answer = {"selections": [{"id": row["id"]} for row in rows
                                      if relevant and QUOTE in row["excerpt"]][:1]}
         else:
             answer = {}

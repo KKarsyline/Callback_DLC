@@ -48,14 +48,12 @@ def _load_review_rows(index):
         return cues, stored
 
 
-def _moments(index):
-    try:
-        rows = index.moment_store.list_all()
-    except TypeError:
-        rows = index.moment_store.list_all(limit=10000)
+def _moments(index, bucket_ids):
+    paged = getattr(index.moment_store, "iter_moments", None)
+    rows = paged(bucket_ids=bucket_ids) if paged else index.moment_store.list_all()
     grouped = defaultdict(list)
     for row in rows or []:
-        if isinstance(row, dict) and row.get("bucket_id"):
+        if isinstance(row, dict) and row.get("bucket_id") and str(row["bucket_id"]) in bucket_ids:
             grouped[str(row["bucket_id"])].append(row)
     return grouped
 
@@ -291,7 +289,7 @@ async def refresh_plan_states(index, limit=24, *, repair_unknown_ids=None):
                               None if repair_unknown_ids is None else set(repair_unknown_ids))
 
 
-async def _review_graph(index):
+async def _review_graph(index, cues):
     from memory_edges import MemoryEdgeStore
     all_buckets = await index._all_buckets()
     raw = getattr(index, "raw_event_store", None)
@@ -302,7 +300,6 @@ async def _review_graph(index):
         retired = raw.superseded_ids() if hasattr(raw, "superseded_ids") else set()
     buckets = {str(b["id"]): b for b in all_buckets if b.get("id") and not retired.intersection(
         int(v) for v in (b.get("metadata") or {}).get("source_raw_event_ids", []) or [] if str(v).isdigit())}
-    moments = await asyncio.to_thread(_moments, index)
     by_edge = defaultdict(list)
     read_edges = index.config.get("list_edges_async")
     edges = await read_edges() if read_edges else MemoryEdgeStore(index.config).list_edges()
@@ -310,6 +307,10 @@ async def _review_graph(index):
         if edge.get("relation_type") in {"same_event", "updates"}:
             for bid in {edge.get("source"), edge.get("target")}:
                 by_edge[bid].append(edge)
+    needed = {str(cue["bucket_id"]) for cue in cues}
+    needed |= {str(end) for bid in tuple(needed) for edge in by_edge.get(bid, [])
+               for end in (edge.get("source"), edge.get("target"))}
+    moments = await asyncio.to_thread(_moments, index, needed)
     return buckets, moments, by_edge
 
 
@@ -369,7 +370,7 @@ async def _refresh(index, limit, repair_ids):
         counts["scanned"] = len(cues)
         if not cues or (repair_ids is not None and not repair_ids):
             return counts
-        buckets, moments_by_bucket, by_edge = await _review_graph(index)
+        buckets, moments_by_bucket, by_edge = await _review_graph(index, cues)
         def collect():
             pending = []
             for cue in cues:
@@ -416,7 +417,7 @@ async def _refresh(index, limit, repair_ids):
                 if not results:
                     counts["failed"] += len(batch)
                     continue
-                graph = await _review_graph(index)
+                graph = await _review_graph(index, [item["cue"] for item in batch])
             except Exception:
                 counts["failed"] += len(batch)
                 continue

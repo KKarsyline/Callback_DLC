@@ -35,12 +35,14 @@ class Review:
             SimpleNamespace(get=AsyncMock(side_effect=self.buckets.get),
                             list_all=AsyncMock(side_effect=lambda **kw: list(self.buckets.values()))),
             SimpleNamespace(superseded_ids=self.retired.copy), None, None)
-        draft = dict(decision(), cue_text="catalogue", quote=CUE, cue_type="unfinished")
-        checked = {"keep": [0], "plans": [{"id": 0, "state": "planned", "quote": PLAN}],
-                   "outcomes": [{"id": 0, "state": "completed", "quote": OUTCOME}]}
-        self.index._complete = AsyncMock(side_effect=map(json.dumps, [{"cues": [draft]}, checked]))
+        draft = {"cue_text": "catalogue", "quote": CUE, "cue_type": "unfinished"}
+        self.index._complete = AsyncMock(side_effect=map(json.dumps, [{"cues": [draft]}, {"keep": [0]}]))
         assert asyncio.run(self.index.rebuild(1))["indexed"] == 1
-        self.cid = self.row()["cue_id"]
+        with self.index._connect() as db:
+            self.cid, mid, version = db.execute(
+                "SELECT cue_id,moment_id,evidence_version FROM assoc_cues").fetchone()
+            db.execute("INSERT INTO assoc_plans VALUES (?,?,?,'planned',?,'completed',?,?,?,'')",
+                       (self.cid, mid, version, PLAN, OUTCOME, mid, version))
 
     def source(self, mid, text):
         self.moments[mid] = {"moment_id": mid, "bucket_id": mid, "text": text, "section": "body",
@@ -262,6 +264,25 @@ def test_stale_link_revision_does_not_supply_an_old_quote_window(review):
     linked = review.evidence()["later_sources"][1]
     assert all(OUTCOME not in w for w in linked["excerpts"])
     assert review.resolve()["outcome_state"] == "unknown"
+
+
+def test_paged_review_reads_only_cue_buckets_and_their_links(review):
+    review.source("follow", OUTCOME)
+    review.source("unrelated", "A separate exhibit label.")
+    review.edges.pop()
+    asked = []
+
+    def iter_moments(bucket_ids=None):
+        asked.append(set(bucket_ids))
+        return [m for m in review.moments.values() if m["bucket_id"] in bucket_ids]
+
+    review.index.moment_store.iter_moments = iter_moments
+    review.index.moment_store.list_all = None
+    answer = [decision(mid="follow")]
+    review.respond(answer, answer)
+    assert review.refresh()["reviewed"] == 1
+    assert asked == [{"own", "follow"}] * 2
+    assert review.resolve()["outcome_source"] == "follow"
 
 
 def test_ombre_vault_scans_once_per_port_per_snapshot(tmp_path):
